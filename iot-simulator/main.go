@@ -146,7 +146,7 @@ func main() {
 			GasAmoniaPpm:        round(gas),
 			DistanceOrganicCm:   round(50 * (1 - fill/100)),
 			DistanceInorganicCm: round(50 * (1 - fill/200)),
-			BatteryPct:          95 - tick/120,
+			BatteryPct:          max(0, 95-tick/120),
 			WifiRssiDbm:         -50 - rand.Intn(15),
 		}
 		if err := c.apiKey("/telemetry", b.APIKey, t); err != nil {
