@@ -8,7 +8,9 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD}
       POSTGRES_DB: ${DB_NAME}
     ports:
-      - "${DB_HOST_PORT}:${DB_PORT}"
+      # Loopback only: host-side backend (go run) reaches PG via 127.0.0.1,
+      # containers use service DNS. A LAN/VPS must not expose Postgres.
+      - "127.0.0.1:${DB_HOST_PORT}:${DB_PORT}"
     # Migrations are applied solely by the backend on startup (see
     # visiobin-backend/migrations in the backend image). Do NOT mount them
     # into /docker-entrypoint-initdb.d as well: the backend migrations are
@@ -100,7 +102,7 @@ services:
     container_name: visiobin-adminer
     restart: unless-stopped
     ports:
-      - "${ADMINER_PORT}:${ADMINER_CONTAINER_PORT}"
+      - "127.0.0.1:${ADMINER_PORT}:${ADMINER_CONTAINER_PORT}"
     depends_on:
       - postgres
 
