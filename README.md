@@ -46,7 +46,7 @@
 VisioBin adalah sistem tempat sampah pintar yang mampu:
 
 - 🤖 **Mengklasifikasikan sampah** secara otomatis (Organik / Anorganik) menggunakan kamera + model YOLOv8 ONNX yang berjalan di Raspberry Pi
-- 📊 **Memantau kondisi bin** secara realtime: tingkat kepenuhan (ToF sensor), berat (load cell), kadar gas amonia (MQ-137), baterai, dan sinyal WiFi
+- 📊 **Memantau kondisi bin** secara realtime: tingkat kepenuhan (dihitung dari berat load cell, tanpa ToF), berat (load cell), kadar gas amonia (MQ-137), dan sinyal WiFi
 - 🔄 **Memilah sampah otomatis** via servo motor berdasarkan hasil klasifikasi AI
 - 📱 **Mengirim notifikasi** ke petugas melalui mobile app (FCM) saat bin hampir penuh atau ada anomali
 - 📈 **Menampilkan dashboard** analitik: grafik historis, prediksi kepenuhan, statistik klasifikasi, dan peta lokasi bin
@@ -62,10 +62,9 @@ VisioBin adalah sistem tempat sampah pintar yang mampu:
 │  [Pi Camera v2]                                             │
 │       ↓ (CSI / USB)                                        │
 │  [Raspberry Pi 4]  ←──── UART ────→  [ESP32 DevKit]        │
-│   YOLOv8 ONNX                           ├─ VL53L0X x2 (ToF)│
-│   uart_bridge.py                        ├─ HX711 (Berat)   │
-│   ai_bridge_onnx.py                     ├─ MQ-137 (Gas)    │
-│                                         └─ Servo Motor     │
+│   edge_node.py                          ├─ HX711 x2 (Berat)│
+│   YOLOv8 ONNX + stream                  ├─ MQ-137 (Gas)    │
+│   (kamera, AI, servo, telemetry)        └─ Servo Motor     │
 └───────────────────┬─────────────────────────────────────────┘
                     │ HTTP/REST
                     ↓
@@ -108,7 +107,8 @@ VisioBin/                   # 📂 Folder kerja (semua repo di-clone bersebelaha
 ├── visiobin-infra/         # ⚙️  Repo ini
 │   ├── .env                #    Konfigurasi bersama
 │   ├── .env.example        #    Template konfigurasi
-│   └── docker-compose.yml  #    Orkestrasi semua service
+│   ├── docker-compose.yml  #    Orkestrasi semua service
+│   └── iot-simulator/      #    Simulator telemetry tanpa hardware
 │
 ├── visiobin-backend/       # 🔵 Go REST API
 │   ├── cmd/server/         #    Entry point (main.go)
@@ -151,21 +151,14 @@ VisioBin/                   # 📂 Folder kerja (semua repo di-clone bersebelaha
 ├── visiobin-ai-model/      # 🧠 Python AI (YOLOv8 ONNX)
 │   ├── best.pt             #    Model PyTorch (YOLOv8)
 │   ├── best.onnx           #    Model ONNX (untuk Raspberry Pi)
-│   ├── ai_bridge_onnx.py   #    Bridge kamera → AI → ESP32
-│   ├── uart_bridge.py      #    Bridge UART ESP32 → Backend
+│   ├── edge_node.py        #    Kamera + AI + servo UART + telemetry + stream
+│   ├── deploy/             #    systemd unit + panduan instalasi
 │   └── test_images/        #    Gambar uji inferensi
 │
 └── visiobin-iot-firmware/  # 🟡 Arduino / ESP32
     ├── ESP32_Firmware/     #    Firmware utama (produksi)
     ├── ESP32_Calibration/  #    Kalibrasi Load Cell HX711
-    └── ESP32_Test/         #    Test per sensor (lihat README di dalamnya)
-        ├── Hardware_Test/
-        ├── Test_TCA9548A/
-        ├── Test_VL53L0X_Organic/
-        ├── Test_VL53L0X_Inorganic/
-        ├── Test_HX711/
-        ├── Test_MQ137/
-        └── Test_Servo/
+    └── ESP32_Test/         #    Test servo (lihat README di dalamnya)
 ```
 
 ---
@@ -177,32 +170,30 @@ VisioBin/                   # 📂 Folder kerja (semua repo di-clone bersebelaha
 | Komponen | Model | Fungsi | Pin ESP32 |
 |---|---|---|---|
 | Mikrokontroler | ESP32 DevKit V1 | Controller utama | — |
-| Single Board Computer | Raspberry Pi 4 (4GB) | Edge AI + Backend relay | — |
+| Single Board Computer | Raspberry Pi 4 (3/4GB) | Edge AI + Backend relay | — |
 | Kamera | Pi Camera v2 / USB Webcam | Input klasifikasi sampah | CSI / USB |
-| Sensor Jarak (Organik) | VL53L0X | Kepenuhan bin organik | I2C via TCA9548A Ch.0 |
-| Sensor Jarak (Anorganik) | VL53L0X | Kepenuhan bin anorganik | I2C via TCA9548A Ch.1 |
-| I2C Multiplexer | TCA9548A | Mengelola 2x VL53L0X | SDA=D21, SCL=D22 |
-| Sensor Berat | HX711 + Load Cell | Berat sampah | DT=D18, SCK=D19 |
+| Sensor Berat (Anorganik) | HX711 + Load Cell | Berat sampah anorganik | DT=D25, SCK=D32 |
+| Sensor Berat (Organik) | HX711 + Load Cell | Berat sampah organik | DT=D26, SCK=D33 |
 | Sensor Gas | MQ-137 | Kadar amonia (NH₃) | GPIO34 (Analog) |
-| Servo Motor | SG90 / MG996R | Pemilah sampah otomatis | D15 |
+| Servo Motor | SG90 / MG996R | Pemilah sampah otomatis | D13 |
 | LED Status | Built-in LED | Indikator status firmware | D2 |
+
+> Sensor jarak **VL53L0X / TCA9548A tidak dipakai**. Tingkat kepenuhan dihitung dari berat
+> (`VISIOBIN_MAX_WEIGHT_KG`, default 20 kg) lalu dikonversi ke persen dan jarak estimasi.
 
 ### Wiring Ringkas
 
 ```
 ESP32          →   Komponen
 ────────────────────────────────
-D21 (SDA)      →   TCA9548A SDA
-D22 (SCL)      →   TCA9548A SCL
-TCA Ch.0       →   VL53L0X (Organik)
-TCA Ch.1       →   VL53L0X (Anorganik)
-D18            →   HX711 DT
-D19            →   HX711 SCK
+D25            →   HX711 #1 DT (anorganik)
+D32            →   HX711 #1 SCK
+D26            →   HX711 #2 DT (organik)
+D33            →   HX711 #2 SCK
 GPIO34         →   MQ-137 A0
-D15            →   Servo Signal
+D13            →   Servo Signal
 ────────────────────────────────
-Supply: VL53L0X & TCA → 3.3V
-        HX711          → 3.3V atau 5V
+Supply: HX711          → 3.3V atau 5V
         MQ-137 & Servo → 5V (WAJIB)
 ```
 
@@ -227,7 +218,6 @@ Supply: VL53L0X & TCA → 3.3V
 
 | Library | Author | Untuk |
 |---|---|---|
-| Adafruit VL53L0X | Adafruit | Sensor ToF |
 | HX711 | Bogdan Necula | Load Cell |
 | ESP32Servo | Kevin Harrington | Servo |
 | ArduinoJson | Benoit Blanchon | JSON serialization |
@@ -253,10 +243,11 @@ DB_NAME=visiobin
 # Backend
 BACKEND_PORT=8082           # Port backend API
 JWT_SECRET=...              # Ganti dengan string random yang kuat
-API_KEY=visiobin-iot-secret-key  # API key untuk ESP32/Raspberry Pi
+API_KEY=visiobin-iot-secret-key  # Hanya dipakai simulator/legacy; ingest IoT divalidasi per bin
 
 # Web Dashboard
 NEXT_PUBLIC_API_URL=http://localhost:8082/api/v1
+NEXT_PUBLIC_CAMERA_STREAM_URL=http://192.168.X.X:8000/stream
 DASHBOARD_PORT=3000
 
 # Mobile App (sesuaikan IP server)
@@ -268,6 +259,15 @@ CAMERA_STREAM_URL=http://192.168.X.X:8000/stream
 VISIOBIN_UART_PORT=/dev/ttyUSB0   # Port USB ESP32 di Raspberry Pi
 VISIOBIN_BIN_ID=VBIN-01           # ID bin yang terhubung
 ```
+
+> 🔑 **API key ingest.** `POST /telemetry` dan `/classifications` memakai `X-API-Key` yang
+> harus sama dengan kolom `bins.api_key` (dibuat oleh migrasi 003). Ambil nilainya:
+>
+> ```bash
+> psql -h localhost -p 5433 -U postgres -d visiobin -c "SELECT id,name,api_key FROM bins;"
+> ```
+>
+> Lalu pakai key itu di `.env` edge node (`API_KEY`) dan simulator.
 
 > ⚠️ **Jangan commit file `.env`** ke Git — sudah ada di `.gitignore`.
 
@@ -302,6 +302,16 @@ Service yang berjalan:
 | Web Dashboard | http://localhost:3000 | Admin dashboard |
 | Adminer (DB GUI) | http://localhost:8081 | Manajemen database |
 | PostgreSQL | localhost:5433 | Database (internal) |
+
+Tanpa hardware (Pi/ESP32), nyalakan simulator untuk mengisi telemetry dan klasifikasi:
+
+```bash
+docker compose --profile simulator up -d simulator
+```
+
+Simulator login sebagai admin, memakai bin pertama, lalu mengirim telemetry tiap
+`SIMULATOR_INTERVAL` detik. Skenario: `default`, `filling`, `gas`, `mixed`.
+Detail: [`iot-simulator/README.md`](iot-simulator/README.md).
 
 Cek status:
 ```bash
@@ -340,6 +350,14 @@ npm install
 npm run dev
 ```
 
+Variabel minimum di `.env.local`:
+
+```env
+NEXT_PUBLIC_API_URL=http://localhost:8082/api/v1
+NEXT_PUBLIC_CAMERA_STREAM_URL=http://<ip-pi>:8000/stream
+CAMERA_STREAM_URL=http://<ip-pi>:8000/stream
+```
+
 Buka: http://localhost:3000
 
 #### 🔴 Mobile App (Flutter)
@@ -358,14 +376,16 @@ flutter run \
 
 ```bash
 cd visiobin-ai-model
-pip install -r requirements.txt   # jika ada, atau install manual
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install -r requirements.txt
 
-# Jalankan UART bridge (ESP32 → Backend)
-python uart_bridge.py
+# Satu proses: kamera + AI + servo + telemetry + stream
+.venv/bin/python edge_node.py
 
-# Jalankan AI bridge (Kamera → AI → ESP32)
-python ai_bridge_onnx.py --onnx best.onnx --capture
+# Halaman uji kamera & servo: http://<ip-pi>:8000/
 ```
+
+Instalasi sebagai service: lihat [`deploy/README.md`](https://github.com/VisioBin/visiobin-ai-model/blob/main/deploy/README.md).
 
 #### 🟡 Upload Firmware ESP32
 
@@ -442,18 +462,21 @@ POST /api/v1/telemetry
 X-API-Key: <api_key_bin>
 Content-Type: application/json
 
-# Format dari ESP32 Firmware (field pendek):
+# Format dari edge node Raspberry Pi (field panjang, sudah dikonversi):
 {
   "bin_id": "<uuid-bin>",
-  "dist_org": 25.5,        // jarak ke sampah organik (cm)
-  "dist_inorg": 18.2,      // jarak ke sampah anorganik (cm)
-  "weight_org": 1.2,       // berat organik (kg)
-  "weight_inorg": 0.8,     // berat anorganik (kg)
-  "gas_ppm": 12.5,         // kadar amonia (PPM)
-  "battery_pct": 87,       // baterai ESP32 (%)
-  "wifi_rssi_dbm": -52     // sinyal WiFi (dBm)
+  "weight_organic_kg": 1.2,     // berat organik (kg)
+  "weight_inorganic_kg": 0.8,   // berat anorganik (kg)
+  "gas_amonia_ppm": 12.5,       // kadar amonia (PPM)
+  "distance_organic_cm": 25.5,  // estimasi jarak (cm) dari berat
+  "distance_inorganic_cm": 18.2,
+  "wifi_rssi_dbm": -52,         // opsional
+  "battery_pct": 87             // opsional (default 100)
 }
 ```
+
+Nilai yang tidak dikirim memakai default: `battery_pct=100`, `wifi_rssi_dbm=-50`.
+Field pendek (`dist_org`, `weight_org`, `gas_ppm`) tetap diterima untuk kompatibilitas.
 
 #### Klasifikasi AI
 ```
@@ -509,15 +532,13 @@ Sebelum memasang ke fisik tempat sampah, uji setiap sensor secara terpisah.
 
 ### Urutan Testing
 ```
-1. Test_TCA9548A       → Pastikan I2C multiplexer terdeteksi
-2. Test_VL53L0X_Organic    → Test sensor jarak kompartemen organik
-3. Test_VL53L0X_Inorganic  → Test sensor jarak kompartemen anorganik
-4. Test_HX711          → Test load cell + kalibrasi berat
-5. Test_MQ137          → Test sensor gas (warm-up 60 detik!)
-6. Test_Servo          → Test servo sorter
-7. Hardware_Test       → Test semua sekaligus (validasi akhir)
-8. ESP32_Firmware      → Upload firmware produksi
+1. Test_Servo          → Test servo sorter
+2. Test_HX711          → Test load cell + kalibrasi berat
+3. Test_MQ137          → Test sensor gas (warm-up 60 detik!)
+4. ESP32_Firmware      → Upload firmware produksi
 ```
+
+> Sketch ToF/TCA9548A sudah tidak dipakai dan tidak ada di repo.
 
 ### Kalibrasi Load Cell
 ```
@@ -545,27 +566,25 @@ Model: **YOLOv8n Classification** (dieksport ke ONNX untuk inferensi di Raspberr
 ```bash
 cd visiobin-ai-model
 
-# Test inferensi dengan gambar statis
-python test_inference.py
+# Test inferensi dengan gambar statis (tanpa kamera)
+python3 test_inference_cls.py
 
-# Live dengan kamera (mode produksi)
-python ai_bridge_onnx.py --onnx best.onnx --capture
+# Produksi: kamera + AI + servo + telemetry + stream
+.venv/bin/python edge_node.py
 
-# Dengan UART ke ESP32
-python ai_bridge_onnx.py --onnx best.onnx \
-  --uart-port /dev/ttyUSB0 \
-  --capture
-
-# Stream kamera ke web (untuk monitoring)
-python stream_server.py
+# Halaman uji kamera & servo
+# http://<ip-pi>:8000/
 ```
 
 ### Kelas Output
 
 | Output AI | Perintah ke ESP32 | Servo |
 |---|---|---|
-| `organic` / `organik` | `CLASSIFY:ORGANIC\n` | Gerak ke 45° |
-| `inorganic` / `anorganik` | `CLASSIFY:INORGANIC\n` | Gerak ke 135° |
+| `Organik` | `CLASSIFY:ORGANIK\n` | putar kanan → balik |
+| `Anorganik` | `CLASSIFY:ANORGANIK\n` | putar kiri → balik |
+
+Servo hanya bergerak **sekali per objek**: butuh 3 frame konsisten ≥85%, lalu terkunci
+sampai objek hilang (`VISIOBIN_THRESHOLD`, `VISIOBIN_CONFIRM_FRAMES`, `VISIOBIN_COOLDOWN`).
 
 ---
 
